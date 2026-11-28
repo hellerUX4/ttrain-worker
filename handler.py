@@ -80,33 +80,66 @@ def load_model(name="dinov2_vits14"):
     return model
 
 
+def inference_batches(items, infer, batch_size):
+    import torch
+
+    def evaluate(chunk):
+        try:
+            return infer(chunk)
+        except torch.cuda.OutOfMemoryError:
+            if len(chunk) == 1:
+                raise
+        torch.cuda.empty_cache()
+        middle = len(chunk) // 2
+        return evaluate(chunk[:middle]) + evaluate(chunk[middle:])
+
+    for start in range(0, len(items), batch_size):
+        yield from evaluate(items[start:start + batch_size])
+
+
+def gpu_batch_size(resolution, device):
+    return max(1, min(16, 2_000_000 // (resolution * resolution))) if device == "cuda" else 1
+
+
 def embed_real(images, resolution=336, model_name="dinov2_vits14", processing_version=1):
     import torch
-    from torchvision import transforms
     model = load_model(model_name)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model.to(device)
     tf = configured_transform(model, model_name, resolution,
                               {"crop": "pad", "processing_version": 2} if processing_version >= 2 else {})
-    out = []
-    with torch.no_grad():
-        for item in images:
-            img = _decode(item["b64"], processing_version)
-            x = tf(img).unsqueeze(0).to(device)
-            v = model(x)[0].float().cpu().numpy()
-            v = v / (np.linalg.norm(v) + 1e-8)
-            out.append({"id": str(item["id"]), "vector": v.tolist(), "signature": item.get("signature")})
-    return out
+    def infer(items):
+        x = torch.stack([tf(_decode(item["b64"], processing_version)) for item in items]).to(device)
+        vectors = model(x).float().cpu().numpy()
+        return [{"id": str(item["id"]), "vector": (v / (np.linalg.norm(v) + 1e-8)).tolist(),
+                 "signature": item.get("signature")} for item, v in zip(items, vectors, strict=True)]
+
+    with torch.inference_mode():
+        return list(inference_batches(images, infer, gpu_batch_size(resolution, device)))
 
 
 def handle_embed(inp):
     global _PREDICT_MODEL
-    _PREDICT_MODEL = None
     images = training_images(inp)
     res = int(inp.get("resolution", 336))
     if FAKE:
         return {"embeddings": [{"id": str(i["id"]), "vector": fake_vector(_decode(i["b64"]), res)} for i in images]}
-    return {"embeddings": embed_real(images, res, inp.get("model", "dinov2_vits14"), inp.get("processing_version", 1)),
+    import torch
+
+    model_name = inp.get("model", "dinov2_vits14")
+    processing = inp.get("processing_version", 1)
+    start = time.perf_counter()
+    try:
+        embeddings = embed_real(images, res, model_name, processing)
+    except torch.cuda.OutOfMemoryError:
+        if _PREDICT_MODEL is None:
+            raise
+        _PREDICT_MODEL = None
+        embeddings = None
+    if embeddings is None:
+        torch.cuda.empty_cache()
+        embeddings = embed_real(images, res, model_name, processing)
+    return {"embeddings": embeddings, "timing": {"inference_ms": round((time.perf_counter() - start) * 1000)},
             "processing_version": inp.get("processing_version", 1), "resolution": res,
             "model": inp.get("model", "dinov2_vits14")}
 
@@ -201,13 +234,13 @@ def detail_images(image, options):
     return tiles
 
 
-def feature_tensor(model, x):
+def feature_tensor(model, x, inference_chunk=2):
     import torch
     if x.ndim == 4:
         return model(x)
     batch, views = x.shape[:2]
     chunks = []
-    for chunk in x.flatten(0, 1).split(1 if model.training else 2):
+    for chunk in x.flatten(0, 1).split(1 if model.training else inference_chunk):
         if model.training:
             from torch.utils.checkpoint import checkpoint
             chunks.append(checkpoint(model, chunk, use_reentrant=False))
@@ -382,7 +415,7 @@ def transformed_views(image, transform, options, *, include_details=True):
     return torch.stack([transform(view) for view in views])
 
 
-def view_scores(model, head, images, transform, full_transform, options, device, training_options=None):
+def view_scores(model, head, images, transform, full_transform, options, device, training_options=None, *, inference_chunk=2):
     import torch
     from PIL import ImageOps
     views = [images]
@@ -398,7 +431,8 @@ def view_scores(model, head, images, transform, full_transform, options, device,
     for index, view in enumerate(views):
         tf = full_transform if index and options["views"][index-1] == "full" else transform
         x = torch.stack([transformed_views(image, tf, training_options or {}) for image in view]).to(device)
-        scores.append(torch.nn.functional.linear(feature_tensor(model, x), head["weight"], head["bias"]).sigmoid().flatten())
+        features = feature_tensor(model, x, inference_chunk)
+        scores.append(torch.nn.functional.linear(features, head["weight"], head["bias"]).sigmoid().flatten())
     stacked = torch.stack(scores)
     method = options.get("aggregation", "mean")
     return (stacked.min(0).values if method == "min" else stacked.mean(0)).cpu().tolist()
@@ -409,7 +443,8 @@ def prediction_model(encoded):
 
     global _PREDICT_MODEL
     key = hashlib.sha256(encoded.encode("ascii")).digest()
-    if _PREDICT_MODEL is None or _PREDICT_MODEL[0] != key:
+    hit = _PREDICT_MODEL is not None and _PREDICT_MODEL[0] == key
+    if not hit:
         _PREDICT_MODEL = None
         buf = io.BytesIO(base64.b64decode(encoded, validate=True))
         adapter = torch.load(buf, map_location="cpu", weights_only=True)
@@ -417,8 +452,8 @@ def prediction_model(encoded):
         options = adapter.get("training_options") or {}
         transform = configured_transform(model, name, adapter["resolution"], options)
         full = configured_transform(model, name, adapter["resolution"], {"crop": "pad"})
-        _PREDICT_MODEL = (key, model, device, head, transform, full, options)
-    return _PREDICT_MODEL
+        _PREDICT_MODEL = (key, model, device, head, transform, full, options, adapter["resolution"])
+    return _PREDICT_MODEL, hit
 
 
 def handle_lora_predict(inp):
@@ -434,15 +469,26 @@ def handle_lora_predict(inp):
     else:
         import torch
 
-        _, model, device, head, tf, full, training_options = prediction_model(encoded)
+        start = time.perf_counter()
+        (_, model, device, head, tf, full, training_options, resolution), cached = prediction_model(encoded)
+        model_ms = round((time.perf_counter() - start) * 1000)
         processing = training_options.get("processing_version", 1)
-        scores = []
+        budget = gpu_batch_size(resolution, device)
+        grid = int(training_options.get("detail_grid") or 0)
+        image_batch = max(1, budget // (1 + grid * grid))
+
+        def infer(items):
+            decoded = [_decode(item["b64"], processing) for item in items]
+            return view_scores(model, head, decoded, tf, full, options, device, training_options,
+                               inference_chunk=max(2, budget) if len(items) > 1 else 2)
+
+        start = time.perf_counter()
         with torch.inference_mode():
-            for item in images:
-                image = _decode(item["b64"], processing)
-                scores.extend(view_scores(model, head, [image], tf, full, options, device, training_options))
-    return {"scores": {str(item["id"]): score for item, score in zip(images, scores)},
-            "prediction_options": options}
+            scores = list(inference_batches(images, infer, image_batch))
+        timing = {"model_ms": model_ms, "inference_ms": round((time.perf_counter() - start) * 1000),
+                  "model_cached": cached}
+    return {"scores": {str(item["id"]): score for item, score in zip(images, scores, strict=True)},
+            "prediction_options": options, **({"timing": timing} if not FAKE else {})}
 
 
 def training_images(inp, progress=None):
@@ -806,7 +852,7 @@ def handler(job):
     inp = job.get("input") or {}
     task = inp.get("task", "embed")
     if task == "capabilities":
-        result = {"training_tasks": list(TRAIN_TASKS), "processing_version": 2}
+        result = {"training_tasks": list(TRAIN_TASKS), "processing_version": 2, "batched_inference": True}
         if inp.get("check_sam3_access"):
             from huggingface_hub import hf_hub_download
 
@@ -864,3 +910,4 @@ def streaming_handler(job):
 if __name__ == "__main__":
     import runpod
     runpod.serverless.start({"handler": streaming_handler, "return_aggregate_stream": True})
+
