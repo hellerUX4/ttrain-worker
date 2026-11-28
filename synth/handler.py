@@ -9,6 +9,8 @@ import time
 import urllib.request
 import zipfile
 from collections import deque
+from contextlib import nullcontext
+from io import BytesIO
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
@@ -201,8 +203,10 @@ def generate(inp, model, work, progress):
     import torch
 
     size, seed, prompt = inp["size"], inp["seed"], inp["prompt"]
+    count = inp.get("count", 1)
     if (type(size) is not int or size not in model["resolutions"] or type(seed) is not int
-            or not 0 <= seed < 2**32 or not isinstance(prompt, str) or not 1 <= len(prompt) <= 1500):
+            or not 0 <= seed < 2**32 or not isinstance(prompt, str) or not 1 <= len(prompt) <= 1500
+            or type(count) is not int or not 1 <= count <= 20):
         raise ValueError("Ungültige Bildparameter.")
     input_url = inp.get("input_url")
     if not input_url and not model.get("generate_without_adapter"):
@@ -219,29 +223,43 @@ def generate(inp, model, work, progress):
     pipeline.enable_model_cpu_offload()
     pipeline.set_progress_bar_config(disable=True)
     steps = model["preview_steps"]
+    path = work / ("images.zip" if count > 1 else "image.png")
+    archive = zipfile.ZipFile(path, "w") if count > 1 else nullcontext()
+    last_percent = 0
+    with archive as package:
+        for index in range(count):
+            def step_end(_pipeline, step, _timestep, callback_kwargs):
+                nonlocal last_percent
+                percent = 8 + (index * steps + step + 1) * 86 // (count * steps)
+                if percent > last_percent or step == 0:
+                    progress(percent, f"Bild {index + 1} von {count} · Schritt {step + 1} von {steps}")
+                    last_percent = percent
+                return callback_kwargs
 
-    def step_end(_pipeline, step, _timestep, callback_kwargs):
-        progress(8 + (step + 1) * 86 // steps, f"Bild wird erstellt · Schritt {step + 1} von {steps}")
-        return callback_kwargs
-
-    result = pipeline(prompt=prompt, width=size, height=size, num_inference_steps=steps,
-                      guidance_scale=model["guidance"], generator=torch.Generator().manual_seed(seed),
-                      callback_on_step_end=step_end)
-    if any(getattr(result, "nsfw_content_detected", None) or []):
-        raise RuntimeError("Der Sicherheitsfilter des Basismodells hat die Ausgabe zurückgehalten.")
-    path = work / "image.png"
-    result.images[0].save(path, format="PNG")
-    upload(inp["output_url"], path, "image/png")
-    return {"seed": seed, "width": size, "height": size}
+            result = pipeline(prompt=prompt, width=size, height=size, num_inference_steps=steps,
+                              guidance_scale=model["guidance"],
+                              generator=torch.Generator().manual_seed((seed + index) % 2**32),
+                              callback_on_step_end=step_end)
+            if any(getattr(result, "nsfw_content_detected", None) or []):
+                raise RuntimeError(f"Der Sicherheitsfilter des Basismodells hat Bild {index + 1} zurückgehalten.")
+            if package is None:
+                result.images[0].save(path, format="PNG")
+            else:
+                image = BytesIO()
+                result.images[0].save(image, format="PNG")
+                package.writestr(f"image-{index + 1:02d}.png", image.getvalue())
+    progress(97, "Bildserie in R2 speichern" if count > 1 else "Bild in R2 speichern")
+    upload(inp["output_url"], path, "application/zip" if count > 1 else "image/png")
+    return {"seed": seed, "width": size, "height": size, "count": count}
 
 
 def handler(job):
     inp = job.get("input") or {}
     if inp.get("task") == "capabilities":
-        yield {"synth_version": 3, "models": list(MODELS)}
+        yield {"synth_version": 4, "models": list(MODELS)}
         return
     model_id, task = inp.get("model"), inp.get("task")
-    if model_id not in MODELS or task not in ("synth_train", "synth_train_options", "synth_generate"):
+    if model_id not in MODELS or task not in ("synth_train", "synth_train_options", "synth_generate", "synth_generate_series"):
         raise ValueError("Dieses Synthtrain-Modell oder die Aufgabe wird nicht unterstützt.")
     updates = Queue()
 
