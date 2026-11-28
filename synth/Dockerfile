@@ -4,7 +4,7 @@ ARG DIFFUSERS_REV=ffd566461df1ab130c46bee8b0131469bcc756ed
 ENV PYTHONUNBUFFERED=1 HF_HUB_DISABLE_TELEMETRY=1 PIP_NO_CACHE_DIR=1
 RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
 RUN git init /opt/diffusers && git -C /opt/diffusers fetch --depth 1 https://github.com/huggingface/diffusers.git "${DIFFUSERS_REV}" && git -C /opt/diffusers checkout --detach FETCH_HEAD \
-    && python -m pip install /opt/diffusers runpod pillow 'torchvision==0.24.1' 'transformers>=4.57,<5' \
+    && python -m pip install /opt/diffusers runpod pillow 'torchvision==0.24.1' 'transformers==5.24.0' \
         'peft>=0.17' 'accelerate>=1.10' 'torchao==0.15.0' datasets bitsandbytes tensorboard sentencepiece ftfy
 WORKDIR /app
 COPY handler.py models.json ./
