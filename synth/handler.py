@@ -14,6 +14,11 @@ from queue import Empty, Queue
 from threading import Thread
 from urllib.parse import urlsplit
 
+if __package__:
+    from .train_options import flux_target_modules, validate_train_options
+else:
+    from train_options import flux_target_modules, validate_train_options
+
 
 MODELS = json.loads(Path(__file__).with_name("models.json").read_text(encoding="utf-8"))
 TRAINERS = Path("/opt/diffusers/examples/dreambooth")
@@ -102,18 +107,26 @@ def train_command(model_id, model, directory, output, params):
     prompt = params["prompt"]
     if not isinstance(prompt, str) or not 1 <= len(prompt) <= 1500:
         raise ValueError("Ungültige Trainingsbeschreibung.")
+    options = validate_train_options(model, params.get("train_options"))
+    rank = options["rank"]
     command = [
         sys.executable, "-u", str(TRAINERS / model["script"]),
         "--pretrained_model_name_or_path=" + model["train_model"], "--instance_data_dir=" + str(directory),
         "--output_dir=" + str(output), "--instance_prompt=" + prompt, "--resolution=" + str(resolution),
         "--train_batch_size=1", "--gradient_checkpointing", "--mixed_precision=bf16",
-        "--learning_rate=0.0001", "--lr_scheduler=constant", "--lr_warmup_steps=0", "--seed=42",
-        "--max_train_steps=" + str(steps), "--checkpointing_steps=" + str(steps + 1), "--rank=16",
+        f"--learning_rate={options['learning_rate']}", "--lr_scheduler=constant", "--lr_warmup_steps=0", "--seed=42",
+        "--max_train_steps=" + str(steps), "--checkpointing_steps=" + str(steps + 1), f"--rank={rank}",
         "--use_8bit_adam", "--report_to=tensorboard", "--center_crop",
     ]
+    if model.get("revision"):
+        command.append("--revision=" + model["revision"])
     if model_id == "flux2-klein-4b":
         command.extend(["--offload", "--do_fp8_training", "--cache_latents", "--guidance_scale=1",
-                        "--use_aspect_ratio_buckets"])
+                        "--use_aspect_ratio_buckets", f"--lora_alpha={rank // 4}"])
+        if options["blocks"] is not None:
+            command.append("--lora_layers=" + ",".join(flux_target_modules(options["blocks"])))
+    elif options["text_encoder"]:
+        command.append("--train_text_encoder")
     elif model_id == "sd15":
         command.append("--pre_compute_text_embeddings")
     return command
@@ -138,6 +151,7 @@ def preparation_progress(text):
 def train(inp, model_id, model, work, progress):
     archive = work / "dataset.zip"
     directory, output = work / "images", work / "adapter"
+    command = train_command(model_id, model, directory, output, inp)
     progress(1, "Bilder aus R2 laden", stage="fetch")
     download(inp["input_url"], archive, MAX_DATASET_BYTES,
              lambda done, total: progress(1, "Bilder aus R2 laden", stage="fetch", completed=done, total=total))
@@ -145,7 +159,6 @@ def train(inp, model_id, model, work, progress):
                           lambda done, total: progress(2, "Bilder entpacken", stage="unpack", completed=done, total=total))
     archive.unlink()
     progress(3, f"Basismodell und {count} Bilder vorbereiten", stage="setup")
-    command = train_command(model_id, model, directory, output, inp)
     tail = deque(maxlen=12)
     last_report = -1
     last_preparation = None
@@ -191,11 +204,18 @@ def generate(inp, model, work, progress):
     if (type(size) is not int or size not in model["resolutions"] or type(seed) is not int
             or not 0 <= seed < 2**32 or not isinstance(prompt, str) or not 1 <= len(prompt) <= 1500):
         raise ValueError("Ungültige Bildparameter.")
-    progress(4, "LoRA-Adapter und Basismodell laden")
+    input_url = inp.get("input_url")
+    if not input_url and not model.get("generate_without_adapter"):
+        raise ValueError("Für dieses Modell ist ein LoRA-Adapter erforderlich.")
+    progress(4, "LoRA-Adapter und Basismodell laden" if input_url else "Basismodell laden")
     weights = work / "adapter.safetensors"
-    download(inp["input_url"], weights, MAX_ADAPTER_BYTES)
-    pipeline = getattr(diffusers, model["pipeline"]).from_pretrained(model["generate_model"], torch_dtype=torch.bfloat16)
-    pipeline.load_lora_weights(str(work), weight_name=weights.name)
+    if input_url:
+        download(input_url, weights, MAX_ADAPTER_BYTES)
+    revision = {"revision": model["revision"]} if model.get("revision") else {}
+    pipeline = getattr(diffusers, model["pipeline"]).from_pretrained(
+        model["generate_model"], torch_dtype=torch.bfloat16, **revision)
+    if input_url:
+        pipeline.load_lora_weights(str(work), weight_name=weights.name)
     pipeline.enable_model_cpu_offload()
     pipeline.set_progress_bar_config(disable=True)
     steps = model["preview_steps"]
@@ -218,10 +238,10 @@ def generate(inp, model, work, progress):
 def handler(job):
     inp = job.get("input") or {}
     if inp.get("task") == "capabilities":
-        yield {"synth_version": 2, "models": list(MODELS)}
+        yield {"synth_version": 3, "models": list(MODELS)}
         return
     model_id, task = inp.get("model"), inp.get("task")
-    if model_id not in MODELS or task not in ("synth_train", "synth_generate"):
+    if model_id not in MODELS or task not in ("synth_train", "synth_train_options", "synth_generate"):
         raise ValueError("Dieses Synthtrain-Modell oder die Aufgabe wird nicht unterstützt.")
     updates = Queue()
 
@@ -236,7 +256,7 @@ def handler(job):
     def work():
         try:
             with tempfile.TemporaryDirectory(prefix="synthtrain-") as temp:
-                if task == "synth_train":
+                if task in ("synth_train", "synth_train_options"):
                     result = train(inp, model_id, MODELS[model_id], Path(temp), progress)
                 else:
                     result = generate(inp, MODELS[model_id], Path(temp), progress)

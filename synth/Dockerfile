@@ -7,7 +7,7 @@ RUN git init /opt/diffusers && git -C /opt/diffusers fetch --depth 1 https://git
     && python -m pip install /opt/diffusers runpod pillow 'torchvision==0.24.1' 'transformers==5.24.0' \
         'peft>=0.17' 'accelerate>=1.10' 'torchao==0.15.0' datasets bitsandbytes tensorboard sentencepiece ftfy
 WORKDIR /app
-COPY handler.py models.json ./
+COPY handler.py models.json train_options.py ./
 RUN python -c "from diffusers import Flux2KleinPipeline, StableDiffusionXLPipeline, StableDiffusionPipeline; from torchao.float8 import Float8LinearConfig; import handler" \
     && for name in train_dreambooth_lora_flux2_klein.py train_dreambooth_lora_sdxl.py train_dreambooth_lora.py; do python "/opt/diffusers/examples/dreambooth/${name}" --help >/dev/null || exit 1; done
 CMD ["python", "-u", "handler.py"]

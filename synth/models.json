@@ -8,7 +8,8 @@
     "resolutions": [512, 768, 1024],
     "preview_steps": 4,
     "guidance": 1.0,
-    "pipeline": "Flux2KleinPipeline"
+    "pipeline": "Flux2KleinPipeline",
+    "block_groups": {"double": 5, "single": 20}
   },
   "sdxl": {
     "name": "Stable Diffusion XL",
@@ -19,7 +20,22 @@
     "resolutions": [768, 1024],
     "preview_steps": 28,
     "guidance": 7.0,
-    "pipeline": "StableDiffusionXLPipeline"
+    "pipeline": "StableDiffusionXLPipeline",
+    "train_text_encoder": true
+  },
+  "lustify-xl": {
+    "name": "Lustify XL v7",
+    "description": "Fotorealistischer SDXL-Checkpoint · auch direkt ohne LoRA testbar",
+    "train_model": "John6666/lustify-sdxl-nsfw-checkpoint-ggwp-v7-sdxl",
+    "generate_model": "John6666/lustify-sdxl-nsfw-checkpoint-ggwp-v7-sdxl",
+    "revision": "197f8ac519ef7d9405fc70e6882f73f9aa602239",
+    "script": "train_dreambooth_lora_sdxl.py",
+    "resolutions": [768, 1024],
+    "preview_steps": 28,
+    "guidance": 7.0,
+    "pipeline": "StableDiffusionXLPipeline",
+    "train_text_encoder": true,
+    "generate_without_adapter": true
   },
   "sd15": {
     "name": "Stable Diffusion 1.5",
@@ -30,7 +46,8 @@
     "resolutions": [512],
     "preview_steps": 25,
     "guidance": 7.0,
-    "pipeline": "StableDiffusionPipeline"
+    "pipeline": "StableDiffusionPipeline",
+    "train_text_encoder": true
   }
 }
 
