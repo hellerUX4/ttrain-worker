@@ -1,0 +1,36 @@
+{
+  "flux2-klein-4b": {
+    "name": "FLUX.2 [klein] Base 4B",
+    "description": "Fotorealistische Szenen · schnelle Vorschau mit dem 4-Schritt-Modell",
+    "train_model": "black-forest-labs/FLUX.2-klein-base-4B",
+    "generate_model": "black-forest-labs/FLUX.2-klein-4B",
+    "script": "train_dreambooth_lora_flux2_klein.py",
+    "resolutions": [512, 768, 1024],
+    "preview_steps": 4,
+    "guidance": 1.0,
+    "pipeline": "Flux2KleinPipeline"
+  },
+  "sdxl": {
+    "name": "Stable Diffusion XL",
+    "description": "SDXL bei 768 oder 1024 Pixeln · breites Ökosystem für Bildstile",
+    "train_model": "stabilityai/stable-diffusion-xl-base-1.0",
+    "generate_model": "stabilityai/stable-diffusion-xl-base-1.0",
+    "script": "train_dreambooth_lora_sdxl.py",
+    "resolutions": [768, 1024],
+    "preview_steps": 28,
+    "guidance": 7.0,
+    "pipeline": "StableDiffusionXLPipeline"
+  },
+  "sd15": {
+    "name": "Stable Diffusion 1.5",
+    "description": "Kompaktes Modell für günstige Tests bei 512 Pixeln",
+    "train_model": "stable-diffusion-v1-5/stable-diffusion-v1-5",
+    "generate_model": "stable-diffusion-v1-5/stable-diffusion-v1-5",
+    "script": "train_dreambooth_lora.py",
+    "resolutions": [512],
+    "preview_steps": 25,
+    "guidance": 7.0,
+    "pipeline": "StableDiffusionPipeline"
+  }
+}
+
