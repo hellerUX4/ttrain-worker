@@ -80,7 +80,7 @@ def load_model(name="dinov2_vits14"):
     return model
 
 
-def inference_batches(items, infer, batch_size):
+def inference_batches(items, infer, batch_size, *, on_split=None):
     import torch
 
     def evaluate(chunk):
@@ -89,6 +89,8 @@ def inference_batches(items, infer, batch_size):
         except torch.cuda.OutOfMemoryError:
             if len(chunk) == 1:
                 raise
+        if on_split is not None:
+            on_split()
         torch.cuda.empty_cache()
         middle = len(chunk) // 2
         return evaluate(chunk[:middle]) + evaluate(chunk[middle:])
@@ -415,7 +417,7 @@ def transformed_views(image, transform, options, *, include_details=True):
     return torch.stack([transform(view) for view in views])
 
 
-def view_scores(model, head, images, transform, full_transform, options, device, training_options=None, *, inference_chunk=2):
+def view_scores(model, head, images, transform, full_transform, options, device, training_options=None, *, inference_chunk=2, gpu_events=None):
     import torch
     from PIL import ImageOps
     views = [images]
@@ -431,8 +433,14 @@ def view_scores(model, head, images, transform, full_transform, options, device,
     for index, view in enumerate(views):
         tf = full_transform if index and options["views"][index-1] == "full" else transform
         x = torch.stack([transformed_views(image, tf, training_options or {}) for image in view]).to(device)
+        if gpu_events is not None:
+            before, after = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            before.record()
         features = feature_tensor(model, x, inference_chunk)
         scores.append(torch.nn.functional.linear(features, head["weight"], head["bias"]).sigmoid().flatten())
+        if gpu_events is not None:
+            after.record()
+            gpu_events.append((before, after))
     stacked = torch.stack(scores)
     method = options.get("aggregation", "mean")
     return (stacked.min(0).values if method == "min" else stacked.mean(0)).cpu().tolist()
@@ -456,6 +464,23 @@ def prediction_model(encoded):
     return _PREDICT_MODEL, hit
 
 
+def lora_image_scores(images, runtime, options, budget, *, on_split=None, gpu_events=None):
+    import torch
+
+    _, model, device, head, tf, full, training_options, _ = runtime
+    processing = training_options.get("processing_version", 1)
+    grid = int(training_options.get("detail_grid") or 0)
+    image_batch = max(1, budget // (1 + grid * grid))
+
+    def infer(items):
+        decoded = [_decode(item["b64"], processing) for item in items]
+        return view_scores(model, head, decoded, tf, full, options, device, training_options,
+                           inference_chunk=max(2, budget) if len(items) > 1 else 2, gpu_events=gpu_events)
+
+    with torch.inference_mode():
+        return list(inference_batches(images, infer, image_batch, on_split=on_split))
+
+
 def handle_lora_predict(inp):
     images = training_images(inp)
     encoded = inp["adapter_b64"]
@@ -467,28 +492,54 @@ def handle_lora_predict(inp):
         logits = np.asarray([fake_vector(_decode(i["b64"])) for i in images]) @ w + b
         scores = (1 / (1 + np.exp(-np.clip(logits, -40, 40)))).tolist()
     else:
-        import torch
-
         start = time.perf_counter()
-        (_, model, device, head, tf, full, training_options, resolution), cached = prediction_model(encoded)
+        runtime, cached = prediction_model(encoded)
         model_ms = round((time.perf_counter() - start) * 1000)
-        processing = training_options.get("processing_version", 1)
-        budget = gpu_batch_size(resolution, device)
-        grid = int(training_options.get("detail_grid") or 0)
-        image_batch = max(1, budget // (1 + grid * grid))
-
-        def infer(items):
-            decoded = [_decode(item["b64"], processing) for item in items]
-            return view_scores(model, head, decoded, tf, full, options, device, training_options,
-                               inference_chunk=max(2, budget) if len(items) > 1 else 2)
-
+        budget = gpu_batch_size(runtime[-1], runtime[2])
         start = time.perf_counter()
-        with torch.inference_mode():
-            scores = list(inference_batches(images, infer, image_batch))
+        scores = lora_image_scores(images, runtime, options, budget)
         timing = {"model_ms": model_ms, "inference_ms": round((time.perf_counter() - start) * 1000),
                   "model_cached": cached}
     return {"scores": {str(item["id"]): score for item, score in zip(images, scores, strict=True)},
             "prediction_options": options, **({"timing": timing} if not FAKE else {})}
+
+
+def handle_lora_benchmark(inp):
+    import torch
+
+    images = training_images(inp)
+    if FAKE or len(images) != 64 or not torch.cuda.is_available():
+        raise ValueError("Der GPU-Benchmark benötigt genau 64 Bilder und CUDA.")
+    runtime, _ = prediction_model(inp["adapter_b64"])
+    resolution = runtime[-1]
+    grid = int(runtime[-2].get("detail_grid") or 0)
+    options = inp.get("prediction_options") or {}
+    default = gpu_batch_size(resolution, runtime[2])
+    budgets = list(dict.fromkeys((default, 8, 16, 32, 64)))
+    # Compare the same images on one worker after initializing the model.
+    reference = lora_image_scores(images, runtime, options, default)
+    reports = []
+    for order in (budgets, list(reversed(budgets)), budgets[2:] + budgets[:2]):
+        for budget in order:
+            splits = 0
+            gpu_events = []
+
+            def split():
+                nonlocal splits
+                splits += 1
+
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            start = time.perf_counter()
+            scores = lora_image_scores(images, runtime, options, budget, on_split=split, gpu_events=gpu_events)
+            torch.cuda.synchronize()
+            reports.append({"budget": budget, "images_per_batch": max(1, budget // (1 + grid * grid)),
+                            "ms": round((time.perf_counter() - start) * 1000, 2),
+                            "gpu_model_ms": round(sum(start.elapsed_time(end) for start, end in gpu_events), 2),
+                            "peak_bytes": torch.cuda.max_memory_allocated(), "oom_splits": splits,
+                            "max_score_diff": max(abs(a - b) for a, b in zip(scores, reference, strict=True))})
+    return {"gpu": torch.cuda.get_device_name(), "resolution": resolution, "detail_grid": grid,
+            "views": options.get("views", []), "default_budget": default, "reports": reports}
 
 
 def training_images(inp, progress=None):
@@ -866,6 +917,8 @@ def handler(job):
         return handle_embed(inp)
     if task == "lora_predict":
         return handle_lora_predict(inp)
+    if task == "benchmark_lora_predict":
+        return handle_lora_benchmark(inp)
     if task in TRAIN_TASKS:
         return handle_lora(inp)
     return {"error": f"unbekannte Aufgabe: {task}"}
