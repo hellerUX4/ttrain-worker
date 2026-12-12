@@ -561,7 +561,7 @@ def training_images(inp, progress=None):
     return images
 
 
-def download_training_part(url):
+def r2_transfer(url, body=None):
     import json
     from urllib.parse import urlsplit
     from urllib.request import HTTPRedirectHandler, build_opener
@@ -576,6 +576,17 @@ def download_training_part(url):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             return None
 
+    from urllib.request import Request
+    if body is not None:
+        for attempt in range(3):
+            try:
+                with build_opener(NoRedirect()).open(Request(url, body, method="PUT"), timeout=60) as response:
+                    if response.status == 200:
+                        return
+            except OSError:
+                pass
+            time.sleep(1 + attempt)
+        raise RuntimeError("R2-Sicherung fehlgeschlagen.")
     limit = 256 * 1024 * 1024
     try:
         with build_opener(NoRedirect()).open(url, timeout=120) as response:
@@ -584,7 +595,12 @@ def download_training_part(url):
         raise RuntimeError("RunPod konnte die Trainingsbilder nicht aus R2 laden.") from None
     if len(data) > limit:
         raise ValueError("Trainingspaket überschreitet 256 MiB.")
-    images = json.loads(data)
+    return data
+
+
+def download_training_part(url):
+    import json
+    images = json.loads(r2_transfer(url))
     if not isinstance(images, list) or not images:
         raise ValueError("Trainingspaket enthält keine Bilder.")
     return images
@@ -650,10 +666,10 @@ def handle_lora(inp, progress=None):
     if not all(0 < rate < float("inf") for rate in (lr, head_lr)):
         raise ValueError("Lernraten müssen endlich und größer als 0 sein.")
     return train_lora_real(images, blocks, res, epochs, lr, progress, model, validation, head_lr=head_lr, training_options=inp.get("training_options"),
-                           sam3_result_url=inp.get("sam3_result_url"))
+                           sam3_result_url=inp.get("sam3_result_url"), backup=inp.get("backup"))
 
 
-def train_lora_real(images, blocks, res, epochs, lr, progress=None, model_name="dinov2_vits14", validation=(), head_lr=None, training_options=None, sam3_result_url=None):
+def train_lora_real(images, blocks, res, epochs, lr, progress=None, model_name="dinov2_vits14", validation=(), head_lr=None, training_options=None, sam3_result_url=None, backup=None):
     import torch
     import torch.nn as nn
     from random import random
@@ -794,20 +810,60 @@ def train_lora_real(images, blocks, res, epochs, lr, progress=None, model_name="
                       "processed": count, "images": total})
             last_update = now
 
-    for epoch in range(1, epochs + 1):
+    start, offset, stopped = 1, 0, False
+    if backup and backup.get("restore"):
+        state = torch.load(io.BytesIO(r2_transfer(backup["restore"])), map_location="cpu", weights_only=True)
+        if state["id"] != backup["id"] or len(params) != len(state["params"]):
+            raise ValueError("Zwischenstand passt nicht zum Auftrag.")
+        with torch.no_grad():
+            for param, saved in zip(params, state["params"]):
+                param.copy_(saved)
+        opt.load_state_dict(state["optimizer"])
+        best_loss, best_epoch, best_params = state["best"]
+        start, offset, stopped = state["next"]
+        if sampler is not None:
+            sampler.weights = state["weights"]
+        del state
+
+    def snapshot(next_epoch, skip, stop=False):
+        if not backup:
+            return
+        buf = io.BytesIO()
+        torch.save({"id": backup["id"], "params": [p.detach().cpu() for p in params],
+                    "optimizer": opt.state_dict(), "best": (best_loss, best_epoch, best_params),
+                    "weights": sampler.weights if sampler is not None else None,
+                    "next": (next_epoch, skip, stop)}, buf)
+        r2_transfer(backup["checkpoint"], buf.getvalue())
+
+    epoch = start - 1
+    last_save = time.monotonic()
+    for epoch in range(start, start if stopped else epochs + 1):
+        if backup:
+            dl.sampler.generator = torch.Generator().manual_seed(int(backup["id"][:12], 16) + epoch)
         model.train()
         head.train()
-        processed = 0
+        processed = offset
         report_stage("train", 0, len(ds), force=True)
-        for x, y in dl:
+        batches = dl
+        if offset:
+            # Skip indices before decoding images or running segmentation again.
+            from itertools import islice
+            remaining = list(islice(iter(dl.sampler), offset, None))
+            batches = DataLoader(ds, batch_size=batch_size, sampler=remaining)
+        for x, y in batches:
             x, y = x.to(device), y.float().to(device)
             opt.zero_grad()
             feat = feature_tensor(model, x)
             loss = loss_fn(head(feat).squeeze(1), y)
             loss.backward()
             opt.step()
+            if device == "cuda":
+                torch.cuda.synchronize()  # Count only finished GPU batches.
             processed += len(y)
             now = time.monotonic()
+            if backup and now - last_save >= 600:
+                snapshot(epoch, processed)
+                last_save = time.monotonic()
             if progress and (now - last_update >= 2 or processed == len(ds)):
                 progress({"epoch": epoch, "epochs": epochs, "processed": processed, "images": len(ds)})
                 last_update = now
@@ -843,8 +899,12 @@ def train_lora_real(images, blocks, res, epochs, lr, progress=None, model_name="
             if validation_loss < best_loss:
                 best_loss, best_epoch = validation_loss, epoch
                 best_params = [param.detach().cpu().clone() for param in params]
-            if epoch - best_epoch >= 3:
-                break
+            stopped = epoch - best_epoch >= 3
+        offset = 0
+        snapshot(epoch + 1, 0, stopped)
+        last_save = time.monotonic()
+        if stopped:
+            break
 
     report_stage("checkpoint", 0, 1, force=True)
     if best_params is not None:
@@ -887,11 +947,16 @@ def train_lora_real(images, blocks, res, epochs, lr, progress=None, model_name="
                     raise RuntimeError("SAM-3-Masken konnten nicht gespeichert werden.")
         except OSError:
             raise RuntimeError("SAM-3-Masken konnten nicht in R2 gespeichert werden.") from None
-    return {"metrics": metrics, "adapter_b64": encoded,
+    result = {"metrics": metrics, "adapter_b64": encoded,
             "blocks": list(blocks), "epochs": epoch, "best_epoch": best_epoch or epoch,
             "early_stopping": validation_loader is not None, "model": model_name, "training_options": options,
             **({"sam3_masks_uploaded": True} if sam3_result_url and sam3_results else {}),
             **({"sam3_crops": {str(images[i]["id"]): box for i, box in sam3_boxes.items()}} if sam3_boxes else {})}
+
+    if backup:
+        import json
+        r2_transfer(backup["result"], json.dumps({"id": backup["id"], "output": result}).encode())
+    return result
 
 
 TRAIN_TASKS = ("lora_train", "lora_train_early", "lora_train_sampled", "lora_train_early_sampled",
@@ -903,7 +968,7 @@ def handler(job):
     inp = job.get("input") or {}
     task = inp.get("task", "embed")
     if task == "capabilities":
-        result = {"training_tasks": list(TRAIN_TASKS), "processing_version": 2, "batched_inference": True}
+        result = {"training_watch": 1, "protected_lora": 1, "training_tasks": list(TRAIN_TASKS), "processing_version": 2, "batched_inference": True}
         if inp.get("check_sam3_access"):
             from huggingface_hub import hf_hub_download
 
@@ -919,48 +984,129 @@ def handler(job):
         return handle_lora_predict(inp)
     if task == "benchmark_lora_predict":
         return handle_lora_benchmark(inp)
+    if task == "protected_lora":
+        return protected_lora(inp)
     if task in TRAIN_TASKS:
         return handle_lora(inp)
     return {"error": f"unbekannte Aufgabe: {task}"}
 
 
+def protected_lora(inp, progress=None):
+    if inp.get("original_task") not in TRAIN_TASKS or not inp.get("backup") or FAKE:
+        raise ValueError("Gesichertes Training benötigt den aktuellen GPU-Worker.")
+    return handle_lora({**inp, "task": inp["original_task"]}, progress)
+
+
+class TrainingWatch:
+    """Only completed work advances the high-water mark. All times are monotonic."""
+    stages = ("download", "model_load", "setup", "train", "hard_negative",
+              "validation", "checkpoint", "training_evaluation", "saving")
+
+    def __init__(self, now, interval=600, stall=1800, confirmation=60):
+        self.interval, self.stall, self.confirmation = interval, stall, confirmation
+        self.last = now
+        self.next_check = now + interval
+        self.high = None
+        self.suspect = False
+
+    def observe(self, update, now):
+        if update.get("heartbeat"):
+            return
+        stage = update.get("stage", "train")
+        if stage not in self.stages:
+            return
+        mark = (update["epoch"], self.stages.index(stage), update["processed"])
+        if self.high is None or mark > self.high:
+            self.high, self.last = mark, now
+            self.suspect = False
+
+    def stalled(self, now):
+        if now < self.next_check:
+            return False
+        idle = now - self.last
+        if idle < self.stall:
+            self.next_check = min(now + self.interval, self.last + self.stall)
+            return False
+        if not self.suspect:
+            self.suspect = True
+            self.next_check = now + self.confirmation
+            return False
+        return True
+
+
+def training_process(inp, sender):
+    try:
+        train = protected_lora if inp.get("task") == "protected_lora" else handle_lora
+        result = train(inp, lambda p: sender.send(("progress", p)))
+        sender.send(("result", result))
+    except Exception as exc:
+        # Never pass signed storage URLs through to the job log.
+        message = str(exc)
+        sender.send(("error", type(exc).__name__ if "://" in message else message[:1000]))
+    finally:
+        sender.close()
+
+
+def supervised_training(inp, target=training_process, watch=None, tick=10):
+    import multiprocessing
+    ctx = multiprocessing.get_context("spawn")
+    reader, writer = ctx.Pipe(duplex=False)
+    child = ctx.Process(target=target, args=(inp, writer))
+    child.start()
+    writer.close()
+    guard = watch or TrainingWatch(time.monotonic())
+    latest = None
+    try:
+        while True:
+            if reader.poll(tick):
+                try:
+                    kind, value = reader.recv()
+                except EOFError:
+                    raise RuntimeError("Trainingsprozess unerwartet beendet.") from None
+                if kind == "error":
+                    raise RuntimeError(value)
+                if kind == "result":
+                    break
+                latest = value
+                guard.observe(value, time.monotonic())
+            else:
+                value = {**latest, "heartbeat": True} if latest else None
+            if guard.stalled(time.monotonic()):
+                value = {"training_stalled": True, "last_progress": latest,
+                         "error": "Training nach 30 Minuten ohne Fortschritt und erneuter Prüfung gestoppt."}
+                break
+            if value is not None:
+                yield {"training_progress": {**value, "stall_check": guard.suspect}}
+    finally:
+        reader.close()
+        if child.is_alive():
+            child.terminate()
+        child.join(5)
+        if child.is_alive():
+            child.kill()
+            child.join(5)
+        if child.is_alive():
+            raise RuntimeError("Trainingsprozess konnte nicht beendet werden.")
+        child.close()
+    # Report a terminal result only after the GPU process has exited.
+    yield value
+
+
 def streaming_handler(job):
     inp = job.get("input") or {}
-    if inp.get("task") not in TRAIN_TASKS or FAKE:
+    if inp.get("task") not in (*TRAIN_TASKS, "protected_lora") or FAKE:
         yield handler(job)
         return
-
-    from queue import Queue, Empty
-    from threading import Thread
-
-    updates = Queue()
-
-    def train():
-        try:
-            result = handle_lora(inp, lambda progress: updates.put(("progress", progress)))
-            updates.put(("result", result))
-        except Exception as error:
-            updates.put(("error", error))
-
-    Thread(target=train, daemon=True).start()
-    latest = None
-    while True:
-        try:
-            kind, value = updates.get(timeout=10)
-        except Empty:
-            if latest is not None:
-                yield {"training_progress": {**latest, "heartbeat": True}}
-            continue
-        if kind == "error":
-            raise value
-        if kind == "result":
-            yield value
-            return
-        latest = value
-        yield {"training_progress": value}
+    global _PREDICT_MODEL
+    _PREDICT_MODEL = None
+    _MODEL.clear()
+    if "torch" in __import__("sys").modules:
+        import torch
+        if torch.cuda.is_initialized():
+            torch.cuda.empty_cache()
+    yield from supervised_training(inp)
 
 
 if __name__ == "__main__":
     import runpod
     runpod.serverless.start({"handler": streaming_handler, "return_aggregate_stream": True})
-
